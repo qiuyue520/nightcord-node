@@ -63,6 +63,17 @@ const MESSAGE_MAX_CHARS = 256;     // 单条消息长度上限
 const FRAME_MAX_BYTES = 8192;      // 单帧大小上限
 const NAME_MAX_CHARS = 32;         // 昵称上限
 
+// 访客身份有效期：必须和原项目 backend/src/guest.ts 一致（180 天）。
+// 前端 chat-session.js 的 scheduleGuestRenewal 会在“到期前 30 天”重连续期；
+// 如果这里发成 30 天，剩余时间≈0，会导致前端每 1 秒重连一次（表现为成员列表狂闪 + 消息发不出去）。
+const GUEST_LIFETIME_MS = 180 * 24 * 3600 * 1000;
+const GUEST_RENEW_BEFORE_MS = 30 * 24 * 3600 * 1000;
+// 登录用户的认证租期。客户端会在“到期前 60 秒”用 {type:'auth'} 刷新 token，
+// 服务端必须处理该帧（见 handleFrame），否则会被 12 秒超时后断开重连。
+const AUTH_LEASE_MS = 55 * 60 * 1000;
+// 心跳：每 25 秒 ping 一次，防止 Nginx/Cloudflare 把闲置 WebSocket 掐断。
+const HEARTBEAT_MS = 25000;
+
 // ---------------- 数据库 ----------------
 fs.mkdirSync(path.dirname(DB_FILE), { recursive: true });
 const db = new DatabaseSync(DB_FILE);
@@ -355,10 +366,13 @@ const server = http.createServer(async (req, res) => {
     const cookies = parseCookies(req.headers.cookie);
     const existing = verifyGuest(cookies.nc_guest);
 
+    // 剩余不足 30 天就重新签发 180 天的 Cookie；否则沿用旧身份。
+    // 注意：返回的 expiresAt 必须和 Cookie 真实过期时间一致，
+    // 这样前端计时器才不会再触发 1 秒级重连。
     let identity = existing;
-    if (!identity) {
-      const id = 'guest:' + crypto.randomUUID();
-      identity = { id, exp: Date.now() + 30 * 24 * 3600 * 1000 };
+    if (!identity || identity.exp - Date.now() < GUEST_RENEW_BEFORE_MS) {
+      const id = existing?.id || ('guest:' + crypto.randomUUID());
+      identity = { id, exp: Date.now() + GUEST_LIFETIME_MS };
     }
 
     const token = signGuest(identity);
@@ -367,7 +381,7 @@ const server = http.createServer(async (req, res) => {
       id: identity.id,
       expiresAt: identity.exp,
     }, {
-      'Set-Cookie': `nc_guest=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${30 * 24 * 3600}`,
+      'Set-Cookie': `nc_guest=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(GUEST_LIFETIME_MS / 1000)}`,
       ...corsHeaders(req),
     });
   }
@@ -466,6 +480,10 @@ wss.on('connection', (ws, req, roomId) => {
   };
   room.clients.add(client);
 
+  // 心跳：pong 说明还活着
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
+
   ws.on('message', (raw) => {
     // 单帧大小上限（对应原项目的 8192）
     if (raw.length > FRAME_MAX_BYTES) {
@@ -489,7 +507,13 @@ wss.on('connection', (ws, req, roomId) => {
   ws.on('close', () => {
     room.clients.delete(client);
     if (client.user) {
-      broadcast(room, { quit: client.user.displayName, userId: client.user.id });
+      // 同一用户还有其他存活连接时，不要广播“离开”，否则重连瞬间会闪一下“离线”。
+      const stillConnected = [...room.clients].some(
+        (c) => c.ready && c.user && c.user.id === client.user.id,
+      );
+      if (!stillConnected) {
+        broadcast(room, { quit: client.user.displayName, userId: client.user.id });
+      }
       broadcast(room, { type: 'room:members', users: onlineUsers(room) });
     }
     // 房间空了就回收（对应 DO 被回收）
@@ -500,6 +524,23 @@ wss.on('connection', (ws, req, roomId) => {
     room.clients.delete(client);
   });
 });
+
+// 心跳：每 25 秒 ping 一次，没回 pong 的连接判定为死连接并清理。
+// 主要防 Nginx/Cloudflare 在闲置时把 WebSocket 掐断（默认 60 秒空闲超时）。
+const heartbeat = setInterval(() => {
+  for (const room of rooms.values()) {
+    for (const client of room.clients) {
+      if (!client.ws.isAlive) {
+        client.ws.terminate();
+        room.clients.delete(client);
+        continue;
+      }
+      client.ws.isAlive = false;
+      try { client.ws.ping(); } catch { client.ws.terminate(); room.clients.delete(client); }
+    }
+  }
+}, HEARTBEAT_MS);
+heartbeat.unref();
 
 function onlineUsers(room) {
   const seen = new Map();
@@ -549,11 +590,13 @@ function sendWelcome(client, room) {
   }
 
   // 2) 发 session（前端靠这个拿 displayName / 身份）
+  // guestExpiresAt 必须来自签发的访客身份（180 天），不能在这里再算一个 30 天。
+  const guest = client.user.authenticated ? null : verifyGuest(parseCookies(client.req.headers.cookie).nc_guest);
   ws.send(JSON.stringify({
     type: 'session',
     user: client.user,
-    authExpiresAt: client.user.authenticated ? Date.now() + 55 * 60 * 1000 : 0,
-    guestExpiresAt: client.user.authenticated ? 0 : Date.now() + 30 * 24 * 3600 * 1000,
+    authExpiresAt: client.user.authenticated ? Date.now() + AUTH_LEASE_MS : 0,
+    guestExpiresAt: guest ? guest.exp : 0,
   }));
 
   // 3) 广播“有人来了” + 刷新在线名单
@@ -615,6 +658,30 @@ async function handleFrame(client, room, frame) {
   }
 
   // ---- 已就绪：处理消息 ----
+  // 登录用户的 token 续期：前端会在 authExpiresAt 前 60 秒发 {type:'auth', accessToken}。
+  // 这里必须处理，否则前端 12 秒后断开重连（表现为周期性掉线/闪烁）。
+  if (frame.type === 'auth') {
+    if (!tokenVerifier) {
+      ws.send(JSON.stringify({ type: 'error', code: 'auth_unavailable', error: '后端未配置 SEKAI Pass。' }));
+      return;
+    }
+    const profile = await tokenVerifier.verify(frame.accessToken);
+    if (!profile || profile.id !== client.user?.id) {
+      ws.send(JSON.stringify({ type: 'error', code: 'auth_required', error: '登录状态已失效，请重新登录。' }));
+      return;
+    }
+    // 前端刷新帧不带 isMobile，沿用连接时记录的设备类型
+    client.user = { ...profile, isMobile: client.user.isMobile === true };
+    client.authExpiresAt = Date.now() + AUTH_LEASE_MS;
+    ws.send(JSON.stringify({
+      type: 'session',
+      user: client.user,
+      authExpiresAt: client.authExpiresAt,
+      guestExpiresAt: 0,
+    }));
+    return;
+  }
+
   // 前端发消息是 {"message": "..."}，不带 type（见 websocket-mgr.js send()）。
   // 所以判断条件不能只看 type，还要接受"只有 message 字段"的帧。
   if (frame.type === 'message' || (typeof frame.message === 'string' && !frame.type)) {

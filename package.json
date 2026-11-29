@@ -1,0 +1,18 @@
+{
+  "name": "nightcord-node",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "jose": "^6.2.18",
+    "web-push": "^4.0.0",
+    "ws": "^8.22.2"
+  }
+}

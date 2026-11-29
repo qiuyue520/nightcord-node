@@ -289,15 +289,14 @@ function readJsonBody(req, limit = 64 * 1024) {
  * 现在：只接受 SEKAI Pass 的 Bearer token，暂时不验签，直接当作未登录。
  * 接上 sekai-pass 后，把这里换成校验 JWT（jwks 拿公钥）并返回 `sekai:<sub>`。
  */
-function pushOwnerFromRequest(req) {
+async function pushOwnerFromRequest(req) {
+  if (!tokenVerifier) return null;
   const auth = req.headers.authorization || '';
-  if (!/^Bearer\s+\S+$/i.test(auth)) return null;
-  return pushTokenVerifier ? pushTokenVerifier(auth.replace(/^Bearer\s+/i, '')) : null;
+  const match = /^Bearer\s+(.+)$/i.exec(auth);
+  if (!match) return null;
+  const profile = await tokenVerifier.verify(match[1]);
+  return profile?.id || null;
 }
-
-/** 由接入 SEKAI Pass 时注入；返回 'sekai:<sub>' 或 null */
-let pushTokenVerifier = null;
-function setPushTokenVerifier(fn) { pushTokenVerifier = typeof fn === 'function' ? fn : null; }
 
 function serveStatic(req, res, pathname) {
   // /stickers、/emojis 是本地资源目录（在 nightcord-node/public 下），
@@ -397,9 +396,8 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, pushService.config(), cors);
     }
 
-    // 下面几个都要登录。自建后端暂未接 SEKAI Pass，先按「访客不可用」处理，
-    // 接上 Pass 后把 ownerFromRequest 换成真正的校验即可。
-    const owner = pushOwnerFromRequest(req);
+    // 下面几个都要登录。用 tokenVerifier 验签 Bearer token，返回 sekai:<sub>。
+    const owner = await pushOwnerFromRequest(req);
     if (!owner) {
       return sendJson(res, 401, { code: 'login_required' }, cors);
     }

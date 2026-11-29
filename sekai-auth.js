@@ -17,11 +17,15 @@ class SekaiTokenVerifier {
    * @param {string} opts.issuer   例如 https://id.nightcord.xiaonai.top
    * @param {number} [opts.timeoutMs] 调 userinfo 的超时
    */
-  constructor({ issuer, timeoutMs = 10_000 }) {
+  constructor({ issuer, endpoint, timeoutMs = 10_000 }) {
     if (!issuer) throw new Error('SekaiTokenVerifier 需要 issuer');
     this.issuer = issuer.replace(/\/$/, '');
     this.timeoutMs = timeoutMs;
-    this.userinfoUrl = this.issuer + '/oauth/userinfo';
+    // 内网直连端点：本机访问自己的公网域名可能只解析到 IPv6 导致 fetch failed。
+    // endpoint 只用于实际发请求；issuer 仍是身份标识（保持公网域名）。
+    const ep = (endpoint || this.issuer).trim();
+    this.endpoint = ep.endsWith('/') ? ep.slice(0, -1) : ep;
+    this.userinfoUrl = this.endpoint + '/oauth/userinfo';
 
     // 缓存已验过的 token（key: token → profile），token 本身不落日志、不落库。
     this.cache = new Map();
@@ -102,7 +106,7 @@ class SekaiTokenVerifier {
   /** 供启动自检用：确认能访问 issuer */
   async probe() {
     try {
-      const res = await fetch(this.issuer + '/.well-known/openid-configuration', {
+      const res = await fetch(this.endpoint + '/.well-known/openid-configuration', {
         signal: AbortSignal.timeout(8000),
       });
       return { ok: res.ok, status: res.status };

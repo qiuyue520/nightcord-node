@@ -101,6 +101,7 @@ let tokenVerifier = null;
 if (SEKAI_ISSUER) {
   tokenVerifier = new SekaiTokenVerifier({
     issuer: SEKAI_ISSUER,
+    endpoint: process.env.SEKAI_INTERNAL_ORIGIN || undefined,
     audience: process.env.SEKAI_AUDIENCE || undefined,
   });
   console.log(`[auth] 已启用 SEKAI Pass 验签，issuer = ${SEKAI_ISSUER}`);
